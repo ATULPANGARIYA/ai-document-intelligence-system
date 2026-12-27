@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { getAccessToken } from "./authService";
 
 import {
   LayoutDashboard,
@@ -22,7 +23,23 @@ import {
 
 import "./App.css";
 
-const API_URL = "http://127.0.0.1:8000";
+const API_URL =
+  import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+
+// Authenticated API request helper
+async function authenticatedFetch(url, options = {}) {
+  const accessToken = await getAccessToken();
+
+  const headers = {
+    ...(options.headers || {}),
+    Authorization: `Bearer ${accessToken}`,
+  };
+
+  return fetch(url, {
+    ...options,
+    headers,
+  });
+}
 
 function App() {
   const [documents, setDocuments] = useState([]);
@@ -39,27 +56,41 @@ function App() {
   const [activePage, setActivePage] = useState("dashboard");
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
-  // PDF PREVIEW STATE
+  // PDF preview states
   const [previewDocument, setPreviewDocument] = useState(null);
+  const [previewUrl, setPreviewUrl] = useState(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState("");
 
   const fileInputRef = useRef(null);
   const chatEndRef = useRef(null);
 
+  // Load documents on application start
   useEffect(() => {
     fetchDocuments();
   }, []);
 
+  // Automatically scroll chat
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({
       behavior: "smooth",
     });
   }, [messages]);
 
+  // Revoke PDF Blob URL when it changes or component unmounts
+  useEffect(() => {
+    return () => {
+      if (previewUrl) {
+        URL.revokeObjectURL(previewUrl);
+      }
+    };
+  }, [previewUrl]);
+
   // Close PDF preview using Escape key
   useEffect(() => {
     function handleEscape(event) {
       if (event.key === "Escape") {
-        setPreviewDocument(null);
+        closePDFPreview();
       }
     }
 
@@ -70,26 +101,34 @@ function App() {
     };
   }, []);
 
+  // FETCH DOCUMENTS
   async function fetchDocuments() {
     try {
       setLoading(true);
 
-      const response = await fetch(`${API_URL}/documents`);
+      const response = await authenticatedFetch(
+        `${API_URL}/documents`
+      );
 
       if (!response.ok) {
-        throw new Error("Could not load documents.");
+        const data = await response.json().catch(() => ({}));
+
+        throw new Error(
+          data.detail || "Could not load documents."
+        );
       }
 
       const data = await response.json();
 
       setDocuments(data.documents || []);
     } catch (error) {
-      console.error(error);
+      console.error("Document loading error:", error);
     } finally {
       setLoading(false);
     }
   }
 
+  // UPLOAD PDF
   async function uploadPDF(event) {
     const file = event.target.files[0];
 
@@ -107,15 +146,20 @@ function App() {
     try {
       setUploading(true);
 
-      const response = await fetch(`${API_URL}/upload-pdf`, {
-        method: "POST",
-        body: formData,
-      });
+      const response = await authenticatedFetch(
+        `${API_URL}/upload-pdf`,
+        {
+          method: "POST",
+          body: formData,
+        }
+      );
 
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.detail || "PDF upload failed.");
+        throw new Error(
+          data.detail || "PDF upload failed."
+        );
       }
 
       alert("PDF uploaded and indexed successfully!");
@@ -132,6 +176,7 @@ function App() {
       ]);
 
       setActivePage("chat");
+
     } catch (error) {
       alert(error.message);
     } finally {
@@ -140,6 +185,7 @@ function App() {
     }
   }
 
+  // SELECT DOCUMENT
   async function selectDocument(document) {
     setSelectedDocument(document);
 
@@ -153,15 +199,15 @@ function App() {
     setActivePage("chat");
 
     try {
-      const response = await fetch(
+      const response = await authenticatedFetch(
         `${API_URL}/chat-history/${document.file_id}`
       );
 
       if (response.ok) {
         const data = await response.json();
 
-        // Support both API response formats
-        const history = data.history || data.chat_history || [];
+        const history =
+          data.history || data.chat_history || [];
 
         if (history.length > 0) {
           const previousMessages = [];
@@ -181,16 +227,29 @@ function App() {
 
           setMessages(previousMessages);
         }
+      } else {
+        const data = await response.json().catch(() => ({}));
+
+        console.error(
+          "Chat history error:",
+          data.detail || response.status
+        );
       }
+
     } catch (error) {
       console.error("Chat history error:", error);
     }
   }
 
+  // SEND QUESTION
   async function sendQuestion(event) {
     event.preventDefault();
 
-    if (!question.trim() || !selectedDocument || questionLoading) {
+    if (
+      !question.trim() ||
+      !selectedDocument ||
+      questionLoading
+    ) {
       return;
     }
 
@@ -208,23 +267,28 @@ function App() {
     setQuestionLoading(true);
 
     try {
-      const response = await fetch(`${API_URL}/ask-question`, {
-        method: "POST",
+      const response = await authenticatedFetch(
+        `${API_URL}/ask-question`,
+        {
+          method: "POST",
 
-        headers: {
-          "Content-Type": "application/json",
-        },
+          headers: {
+            "Content-Type": "application/json",
+          },
 
-        body: JSON.stringify({
-          file_id: selectedDocument.file_id,
-          question: currentQuestion,
-        }),
-      });
+          body: JSON.stringify({
+            file_id: selectedDocument.file_id,
+            question: currentQuestion,
+          }),
+        }
+      );
 
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.detail || "Question processing failed.");
+        throw new Error(
+          data.detail || "Question processing failed."
+        );
       }
 
       setMessages((previous) => [
@@ -235,6 +299,7 @@ function App() {
           source_pages: data.source_pages,
         },
       ]);
+
     } catch (error) {
       setMessages((previous) => [
         ...previous,
@@ -248,6 +313,7 @@ function App() {
     }
   }
 
+  // DELETE DOCUMENT
   async function deleteDocument(document) {
     const confirmed = window.confirm(
       `Are you sure you want to delete "${document.filename}"? This action cannot be undone.`
@@ -256,7 +322,7 @@ function App() {
     if (!confirmed) return;
 
     try {
-      const response = await fetch(
+      const response = await authenticatedFetch(
         `${API_URL}/documents/${document.file_id}`,
         {
           method: "DELETE",
@@ -266,37 +332,76 @@ function App() {
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.detail || "Document deletion failed.");
+        throw new Error(
+          data.detail || "Document deletion failed."
+        );
       }
 
-      if (selectedDocument?.file_id === document.file_id) {
+      if (
+        selectedDocument?.file_id === document.file_id
+      ) {
         setSelectedDocument(null);
         setMessages([]);
         setActivePage("dashboard");
       }
 
-      if (previewDocument?.file_id === document.file_id) {
-        setPreviewDocument(null);
+      if (
+        previewDocument?.file_id === document.file_id
+      ) {
+        closePDFPreview();
       }
 
       await fetchDocuments();
 
       alert("Document deleted successfully!");
+
     } catch (error) {
       alert(error.message);
     }
   }
 
-  // OPEN PDF PREVIEW
-  function openPDFPreview(document) {
+  // OPEN AUTHENTICATED PDF PREVIEW
+  async function openPDFPreview(document) {
     setPreviewDocument(document);
+    setPreviewUrl(null);
+    setPreviewError("");
+    setPreviewLoading(true);
+
+    try {
+      const response = await authenticatedFetch(
+        `${API_URL}/documents/${document.file_id}/preview`
+      );
+
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+
+        throw new Error(
+          data.detail || "Could not load PDF preview."
+        );
+      }
+
+      const blob = await response.blob();
+
+      const objectUrl = URL.createObjectURL(blob);
+
+      setPreviewUrl(objectUrl);
+
+    } catch (error) {
+      setPreviewError(error.message);
+    } finally {
+      setPreviewLoading(false);
+    }
   }
 
   // CLOSE PDF PREVIEW
   function closePDFPreview() {
     setPreviewDocument(null);
+    setPreviewUrl(null);
+    setPreviewError("");
+    setPreviewLoading(false);
   }
 
+  // FORMAT DATE
   function formatDate(date) {
     if (!date) return "N/A";
 
@@ -308,7 +413,9 @@ function App() {
   }
 
   const filteredDocuments = documents.filter((document) =>
-    document.filename.toLowerCase().includes(searchTerm.toLowerCase())
+    document.filename
+      .toLowerCase()
+      .includes(searchTerm.toLowerCase())
   );
 
   return (
@@ -364,7 +471,9 @@ function App() {
             <FileText size={19} />
             <span>My Documents</span>
 
-            <span className="nav-count">{documents.length}</span>
+            <span className="nav-count">
+              {documents.length}
+            </span>
           </button>
 
           <button
@@ -429,6 +538,7 @@ function App() {
           <div className="breadcrumb">
             <span>Workspace</span>
             <span className="breadcrumb-divider">/</span>
+
             <strong>
               {activePage === "dashboard"
                 ? "Dashboard"
@@ -508,7 +618,8 @@ function App() {
 
                   <h2>
                     {documents.reduce(
-                      (total, doc) => total + (doc.total_pages || 0),
+                      (total, doc) =>
+                        total + (doc.total_pages || 0),
                       0
                     )}
                   </h2>
@@ -525,7 +636,8 @@ function App() {
 
                   <h2>
                     {documents.reduce(
-                      (total, doc) => total + (doc.total_chunks || 0),
+                      (total, doc) =>
+                        total + (doc.total_chunks || 0),
                       0
                     )}
                   </h2>
@@ -656,7 +768,9 @@ function App() {
                   type="text"
                   placeholder="Search documents..."
                   value={searchTerm}
-                  onChange={(event) => setSearchTerm(event.target.value)}
+                  onChange={(event) =>
+                    setSearchTerm(event.target.value)
+                  }
                 />
               </div>
 
@@ -734,6 +848,7 @@ function App() {
 
                   <div>
                     <strong>{selectedDocument.filename}</strong>
+
                     <span>
                       {selectedDocument.total_pages || 0} Pages
                     </span>
@@ -750,6 +865,7 @@ function App() {
 
                   {messages.length === 0 && (
                     <div className="chat-welcome">
+
                       <div className="chat-welcome-icon">
                         <Bot size={32} />
                       </div>
@@ -759,6 +875,7 @@ function App() {
                       <p>
                         Ask anything about your selected document.
                       </p>
+
                     </div>
                   )}
 
@@ -838,7 +955,9 @@ function App() {
                     type="text"
                     placeholder="Ask a question about your document..."
                     value={question}
-                    onChange={(event) => setQuestion(event.target.value)}
+                    onChange={(event) =>
+                      setQuestion(event.target.value)
+                    }
                     disabled={questionLoading}
                   />
 
@@ -907,16 +1026,18 @@ function App() {
 
               <div className="pdf-preview-actions">
 
-                <a
-                  href={`${API_URL}/documents/${previewDocument.file_id}/preview`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="preview-open-button"
-                  title="Open PDF in new tab"
-                >
-                  <ExternalLink size={17} />
-                  <span>Open in New Tab</span>
-                </a>
+                {previewUrl && (
+                  <a
+                    href={previewUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="preview-open-button"
+                    title="Open PDF in new tab"
+                  >
+                    <ExternalLink size={17} />
+                    <span>Open in New Tab</span>
+                  </a>
+                )}
 
                 <button
                   className="preview-close-button"
@@ -932,12 +1053,29 @@ function App() {
 
             <div className="pdf-preview-body">
 
-              <iframe
-                key={previewDocument.file_id}
-                src={`${API_URL}/documents/${previewDocument.file_id}/preview`}
-                title={`Preview of ${previewDocument.filename}`}
-                className="pdf-preview-frame"
-              />
+              {previewLoading && (
+                <div className="table-empty">
+                  <LoaderCircle className="spin" size={30} />
+                  <p>Loading PDF preview...</p>
+                </div>
+              )}
+
+              {previewError && (
+                <div className="table-empty">
+                  <FileText size={30} />
+                  <h3>Preview unavailable</h3>
+                  <p>{previewError}</p>
+                </div>
+              )}
+
+              {previewUrl && !previewLoading && (
+                <iframe
+                  key={previewDocument.file_id}
+                  src={previewUrl}
+                  title={`Preview of ${previewDocument.filename}`}
+                  className="pdf-preview-frame"
+                />
+              )}
 
             </div>
 
@@ -1031,8 +1169,6 @@ function DocumentTable({
 
                 <div className="table-actions">
 
-                  {/* PREVIEW BUTTON */}
-
                   <button
                     className="action-button preview-action"
                     onClick={() => onPreview(document)}
@@ -1041,8 +1177,6 @@ function DocumentTable({
                     <Eye size={17} />
                   </button>
 
-                  {/* CHAT BUTTON */}
-
                   <button
                     className="action-button open-action"
                     onClick={() => onSelect(document)}
@@ -1050,8 +1184,6 @@ function DocumentTable({
                   >
                     <MessageSquare size={17} />
                   </button>
-
-                  {/* DELETE BUTTON */}
 
                   <button
                     className="action-button delete-action"
@@ -1076,7 +1208,6 @@ function DocumentTable({
     </div>
 
   );
-
 }
 
 export default App;
