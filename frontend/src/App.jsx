@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { getAccessToken } from "./authService";
-
+import PrivacyNotice from "./PrivacyNotice";
 import {
   LayoutDashboard,
   FileText,
@@ -645,7 +645,7 @@ function App() {
               </div>
 
             </div>
-
+     <PrivacyNotice />
             {/* UPLOAD AREA */}
 
             <div className="upload-section">

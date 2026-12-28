@@ -1,6 +1,10 @@
 import os
 import json
 import uuid
+import time
+import threading
+
+from collections import defaultdict, deque
 
 from dotenv import load_dotenv
 
@@ -9,16 +13,16 @@ from fastapi import (
     UploadFile,
     File,
     HTTPException,
-    Depends
+    Depends,
+    Request
 )
 
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import Response, JSONResponse
 
 from pydantic import BaseModel, Field
 
 from app.cloud_services.auth_service import get_current_user
-
 from app.cloud_services.pdf_service import extract_text_from_pdf
 
 from app.cloud_services.database_service import (
@@ -55,8 +59,91 @@ load_dotenv()
 app = FastAPI(
     title="DocuMind - AI Document Intelligence",
     description="AI-powered PDF document intelligence system.",
-    version="2.1.0"
+    version="2.3.0"
 )
+
+
+# --------------------------------------------------
+# RATE LIMITING MIDDLEWARE
+# --------------------------------------------------
+
+RATE_LIMITS = {
+    "/upload-pdf": (5, 3600),
+    "/ask-question": (20, 60)
+}
+
+DEFAULT_LIMIT = (60, 60)
+
+request_records = defaultdict(deque)
+rate_limit_lock = threading.Lock()
+
+
+@app.middleware("http")
+async def rate_limit_middleware(request: Request, call_next):
+
+    path = request.url.path
+
+    # Skip public and documentation routes
+    excluded_paths = {
+        "/",
+        "/health",
+        "/docs",
+        "/redoc",
+        "/openapi.json",
+        "/docs/oauth2-redirect"
+    }
+
+    if path in excluded_paths or request.method == "OPTIONS":
+        return await call_next(request)
+
+    # Select rate limit
+    limit, window = RATE_LIMITS.get(
+        path,
+        DEFAULT_LIMIT
+    )
+
+    # Identify client IP
+    client_ip = (
+        request.client.host
+        if request.client
+        else "unknown"
+    )
+
+    key = f"{client_ip}:{path}"
+
+    current_time = time.monotonic()
+
+    with rate_limit_lock:
+
+        records = request_records[key]
+
+        # Remove expired requests
+        while records and records[0] <= current_time - window:
+            records.popleft()
+
+        # Check request limit
+        if len(records) >= limit:
+
+            retry_after = max(
+                1,
+                int(window - (current_time - records[0]))
+            )
+
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "success": False,
+                    "detail": "Too many requests. Please try again later."
+                },
+                headers={
+                    "Retry-After": str(retry_after)
+                }
+            )
+
+        # Record current request
+        records.append(current_time)
+
+    return await call_next(request)
 
 
 # --------------------------------------------------
@@ -124,9 +211,13 @@ def health_check():
 # --------------------------------------------------
 # UPLOAD PDF
 # --------------------------------------------------
+# --------------------------------------------------
+# UPLOAD PDF
+# --------------------------------------------------
 
 @app.post("/upload-pdf")
 async def upload_pdf(
+    request: Request,
     file: UploadFile = File(...),
     current_user=Depends(get_current_user)
 ):
@@ -140,21 +231,45 @@ async def upload_pdf(
             detail="Only PDF files are allowed."
         )
 
-    file_content = await file.read()
+    # Maximum upload size: 20 MB
+    MAX_FILE_SIZE = 20 * 1024 * 1024
 
-    if not file_content:
+    # Read file in small chunks to protect memory
+    chunks = []
+    total_size = 0
+
+    try:
+
+        while True:
+
+            chunk = await file.read(1024 * 1024)
+
+            if not chunk:
+                break
+
+            total_size += len(chunk)
+
+            if total_size > MAX_FILE_SIZE:
+
+                raise HTTPException(
+                    status_code=413,
+                    detail="File size cannot exceed 20 MB."
+                )
+
+            chunks.append(chunk)
+
+    finally:
+
+        await file.close()
+
+    if total_size == 0:
 
         raise HTTPException(
             status_code=400,
             detail="Uploaded file is empty."
         )
 
-    if len(file_content) > 20 * 1024 * 1024:
-
-        raise HTTPException(
-            status_code=400,
-            detail="File size cannot exceed 20 MB."
-        )
+    file_content = b"".join(chunks)
 
     if not file_content.startswith(b"%PDF-"):
 
@@ -170,7 +285,6 @@ async def upload_pdf(
 
     try:
 
-        # Extract PDF text
         pages = extract_text_from_pdf(file_content)
 
         if not pages:
@@ -188,13 +302,11 @@ async def upload_pdf(
                 "No readable text found in PDF."
             )
 
-        # Upload PDF to private Supabase Storage
         storage_path = upload_pdf_to_storage(
             file_id,
             file_content
         )
 
-        # Save document with authenticated owner ID
         save_document(
             file_id=file_id,
             filename=file.filename,
@@ -207,7 +319,6 @@ async def upload_pdf(
 
         document_saved = True
 
-        # Generate and store Gemini embeddings
         embedding_result = store_document_embeddings(
             file_id,
             pages
@@ -215,7 +326,6 @@ async def upload_pdf(
 
         total_chunks = embedding_result["total_chunks"]
 
-        # Update chunk count for this user's document
         get_db_connection().table("documents").update(
             {
                 "total_chunks": total_chunks
@@ -243,7 +353,6 @@ async def upload_pdf(
 
     except Exception as error:
 
-        # Roll back partially processed data
         if document_saved:
 
             try:
@@ -272,14 +381,15 @@ async def upload_pdf(
 
 @app.post("/ask-question")
 def ask_question(
-    request: QuestionRequest,
+    request: Request,
+    question_request: QuestionRequest,
     current_user=Depends(get_current_user)
 ):
 
     owner_id = str(current_user.id)
 
     document = get_document(
-        request.file_id,
+        question_request.file_id,
         owner_id
     )
 
@@ -292,10 +402,9 @@ def ask_question(
 
     try:
 
-        # Search only the verified document's chunks
         matched_chunks = search_document(
-            request.file_id,
-            request.question,
+            question_request.file_id,
+            question_request.question,
             top_k=3
         )
 
@@ -306,7 +415,6 @@ def ask_question(
                 detail="No relevant information found."
             )
 
-        # Prepare AI context
         context_parts = []
         source_pages = []
 
@@ -324,23 +432,21 @@ def ask_question(
 
         source_pages = sorted(set(source_pages))
 
-        # Generate answer using Gemini
         answer = generate_answer(
-            request.question,
+            question_request.question,
             context
         )
 
-        # Save chat history
         save_chat_history(
-            request.file_id,
-            request.question,
+            question_request.file_id,
+            question_request.question,
             answer,
             source_pages
         )
 
         return {
             "success": True,
-            "question": request.question,
+            "question": question_request.question,
             "answer": answer,
             "source_pages": source_pages,
             "retrieved_chunks": len(matched_chunks)
@@ -531,12 +637,10 @@ def remove_document(
 
     try:
 
-        # Delete PDF from private storage
         delete_pdf_from_storage(
             document["file_path"]
         )
 
-        # Delete only the authenticated user's record
         delete_document(
             file_id,
             owner_id
